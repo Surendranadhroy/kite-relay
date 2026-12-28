@@ -1,4 +1,4 @@
-// Kite order relay (v5) - sends orders to Zerodha from a STATIC IP, through an HTTP proxy (TrueIP or any provider with the same
+// Kite order relay (v6: more reliable IP check + /broker-request for Upstox / Angel One / Groww) - sends orders to Zerodha from a STATIC IP, through an HTTP proxy (TrueIP or any provider with the same
 // host:port:user:pass model). Zerodha accepts API orders only from the IP registered in the account's developer profile.
 //
 // v5: ONE relay can serve many people. A request may carry its own `proxy_url` (that person's own static-IP proxy); without one the
@@ -165,14 +165,87 @@ app.post('/cancel-order', async (req, res) => {
   }
 });
 
-function egressIp(agent) {
+function fetchText(host, path, agent, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const r = https.request({ hostname: 'ifconfig.me', path: '/ip', method: 'GET', agent }, (resp) => {
-      let b = ''; resp.on('data', (c) => (b += c)); resp.on('end', () => resolve(b.trim()));
+    let done = false;
+    const fin = (fn, v) => { if (!done) { done = true; fn(v); } };
+    const r = https.request({ hostname: host, path, method: 'GET', agent, headers: { 'User-Agent': 'curl/8.5.0', 'Accept': 'text/plain' } }, (resp) => {
+      let b = '';
+      resp.on('data', (c) => { b += c; if (b.length > 2000) resp.destroy(); });
+      resp.on('end', () => fin(resolve, b.trim()));
+      resp.on('close', () => fin(resolve, b.trim()));
     });
-    r.on('error', reject); r.end();
+    r.setTimeout(timeoutMs, () => r.destroy(new Error('timeout after ' + timeoutMs / 1000 + ' s')));
+    r.on('error', (e) => fin(reject, e));
+    r.end();
   });
 }
+// v6: several IP-echo services, a browser-like User-Agent and a timeout (one service refusing a proxy's IP used to make "Test - show my IP" fail).
+async function egressIp(agent) {
+  const tries = [['api.ipify.org', '/'], ['ifconfig.me', '/ip'], ['icanhazip.com', '/'], ['checkip.amazonaws.com', '/']];
+  let lastErr = null;
+  for (const [h, p] of tries) {
+    try {
+      const t = await fetchText(h, p, agent, 12000);
+      if (/^[0-9a-fA-F:.]{3,45}$/.test(t)) return t;
+      lastErr = new Error('unexpected reply from ' + h);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('no IP service answered');
+}
+
+// ---- v6: generic, allow-listed request forwarder so Upstox / Angel One / Groww orders also leave from the static IP ----
+const BROKER_HOSTS = new Set(['api.kite.trade', 'api-hft.upstox.com', 'api.upstox.com', 'apiconnect.angelone.in', 'api.groww.in']);
+function rawRequest(u, method, headers, payload, agent) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method, agent, headers }, (resp) => {
+      let b = '';
+      resp.on('data', (c) => { if (b.length < 2000000) b += c; });
+      resp.on('end', () => {
+        let j; try { j = JSON.parse(b); } catch (e) { j = undefined; }
+        resolve({ status: resp.statusCode, text: b.slice(0, 2000), json: j });
+      });
+    });
+    req.setTimeout(30000, () => req.destroy(new Error('timeout after 30 s')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+app.post('/broker-request', async (req, res) => {
+  const body = req.body || {};
+  if (!secretOk(body.relay_secret)) return res.status(403).json({ ok: false, error: 'Invalid relay secret.' });
+  let u;
+  try { u = new URL(String(body.url || '')); } catch (e) { return res.status(400).json({ ok: false, error: 'Invalid url.' }); }
+  if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || !BROKER_HOSTS.has(u.hostname)) {
+    return res.status(400).json({ ok: false, error: 'This host is not allowed through the relay.' });
+  }
+  const method = String(body.method || 'GET').toUpperCase();
+  if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) return res.status(400).json({ ok: false, error: 'Method not allowed.' });
+  let agent;
+  try { agent = agentFor(body.proxy_url); } catch (e) { return res.status(400).json({ ok: false, error: e.message }); }
+  const headers = {};
+  Object.keys(body.headers || {}).forEach((k) => {
+    if (['host', 'content-length', 'connection', 'transfer-encoding', 'proxy-authorization', 'proxy-connection'].includes(k.toLowerCase())) return;
+    headers[k] = String(body.headers[k]);
+  });
+  let payload = '';
+  if (body.form && typeof body.form === 'object') { payload = new URLSearchParams(body.form).toString(); headers['Content-Type'] = 'application/x-www-form-urlencoded'; }
+  else if (body.json !== undefined && body.json !== null) { payload = JSON.stringify(body.json); if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/json'; }
+  if (payload) headers['Content-Length'] = Buffer.byteLength(payload);
+  if (u.hostname === 'apiconnect.angelone.in' && !Object.keys(headers).some((k) => k.toLowerCase() === 'x-clientpublicip')) {
+    try { headers['X-ClientPublicIP'] = await egressIp(agent); } catch (e) { /* the header is informational */ }
+  }
+  try {
+    const out = await rawRequest(u, method, headers, payload, agent);
+    console.log(new Date().toISOString(), 'BROKER', method, u.hostname + u.pathname, out.status);   // never logs headers, bodies or query strings
+    return res.json({ ok: true, status: out.status, body: out.json !== undefined ? out.json : out.text });
+  } catch (e) {
+    console.error(new Date().toISOString(), 'RELAY ERROR', u.hostname, e.message);
+    return res.status(502).json({ ok: false, error: 'Relay could not reach ' + u.hostname + ' through the proxy: ' + e.message });
+  }
+});
+
 
 // ---- which IP does a proxy leave from? (so a user can check it matches the IP whitelisted on Zerodha) ----
 app.post('/check-proxy', async (req, res) => {
@@ -197,4 +270,4 @@ app.get('/health', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => console.log(`Kite order relay (v5) listening on port ${PORT}${PROXY_URL ? ', default proxy configured' : ', no default proxy (callers bring their own)'}`));
+app.listen(PORT, () => console.log(`Kite order relay (v6) listening on port ${PORT}${PROXY_URL ? ', default proxy configured' : ', no default proxy (callers bring their own)'}`));
